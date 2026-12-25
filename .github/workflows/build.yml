@@ -1,0 +1,129 @@
+name: Amethyst Controller Player 2
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AngelAuraMC/Amethyst-iOS
+          ref: f98c4133c72d39e06ceac42b57cc4477c52105fc
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '8'
+
+      - name: Install tools
+        run: brew install ldid make
+
+      - name: Add second controller support
+        run: |
+          cat > p2.diff <<'PATCH_END'
+          diff --git a/Natives/SurfaceViewController.m b/Natives/SurfaceViewController.m
+          index d8dc313..b48262f 100644
+          --- a/Natives/SurfaceViewController.m
+          +++ b/Natives/SurfaceViewController.m
+          @@ -249,9 +249,9 @@ static GameSurfaceView* pojavWindow;
+                       self.ctrlView.hidden = NO;
+                   }
+               }];
+          -    if (GCController.controllers.count == 1) {
+          +    for (GCController *controller in GCController.controllers) {
+                   [ControllerInput initKeycodeTable];
+          -        [ControllerInput registerControllerCallbacks:GCController.controllers.firstObject];
+          +        [ControllerInput registerControllerCallbacks:controller];
+               }
+           
+               [self.rootView addSubview:self.inputTextField];
+          diff --git a/Natives/input/ControllerInput.m b/Natives/input/ControllerInput.m
+          index e015930..ef5ce2a 100644
+          --- a/Natives/input/ControllerInput.m
+          +++ b/Natives/input/ControllerInput.m
+          @@ -88,9 +88,61 @@ BOOL leftShiftHeld;
+               }
+           }
+           
+          +// Splitscreen: every controller after the first one controls player 2.
+          +// It only sends keyboard keys (the mod's "Laptop (No Numpad)" layout).
+          +static __weak GCController *firstController;
+          +
+          +static void P2Key(int key, BOOL pressed) {
+          +    CallbackBridge_nativeSendKey(key, 0, pressed, 0);
+          +}
+          +
+          +static void P2Button(GCControllerButtonInput *input, int key) {
+          +    input.pressedChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+          +        P2Key(key, pressed);
+          +    };
+          +}
+          +
+          +// Turns a stick into four keys; only sends changes
+          +static void P2Stick(GCControllerDirectionPad *stick, int up, int down, int left, int right) {
+          +    __block BOOL u = NO, d = NO, l = NO, r = NO;
+          +    stick.valueChangedHandler = ^(GCControllerDirectionPad *pad, float x, float y) {
+          +        BOOL nu = y > 0.4f, nd = y < -0.4f, nl = x < -0.4f, nr = x > 0.4f;
+          +        if (nu != u) { u = nu; P2Key(up, nu); }
+          +        if (nd != d) { d = nd; P2Key(down, nd); }
+          +        if (nl != l) { l = nl; P2Key(left, nl); }
+          +        if (nr != r) { r = nr; P2Key(right, nr); }
+          +    };
+          +}
+          +
+          ++ (void)registerSecondPlayerCallbacks:(GCExtendedGamepad *)pad {
+          +    P2Stick(pad.leftThumbstick, GLFW_KEY_DPAD_UP, GLFW_KEY_DPAD_DOWN, GLFW_KEY_DPAD_LEFT, GLFW_KEY_DPAD_RIGHT);
+          +    P2Stick(pad.rightThumbstick, GLFW_KEY_I, GLFW_KEY_K, GLFW_KEY_J, GLFW_KEY_L);
+          +
+          +    P2Button(pad.buttonA, GLFW_KEY_RIGHT_SHIFT);              // jump
+          +    P2Button(pad.buttonB, GLFW_KEY_RIGHT_CONTROL);            // sneak
+          +    P2Button(pad.leftThumbstickButton, GLFW_KEY_RIGHT_ALT);   // sprint
+          +    P2Button(pad.rightTrigger, GLFW_KEY_PERIOD);              // attack
+          +    P2Button(pad.leftTrigger, GLFW_KEY_O);                    // use / place
+          +    P2Button(pad.buttonX, GLFW_KEY_U);                        // break blocks
+          +    P2Button(pad.buttonY, GLFW_KEY_RIGHT_BRACKET);            // inventory
+          +    P2Button(pad.leftShoulder, GLFW_KEY_COMMA);               // previous slot
+          +    P2Button(pad.rightShoulder, GLFW_KEY_LEFT_BRACKET);       // next slot
+          +    P2Button(pad.dpad.down, GLFW_KEY_SEMICOLON);              // drop
+          +    P2Button(pad.dpad.left, GLFW_KEY_APOSTROPHE);             // swap offhand
+          +    P2Button(pad.dpad.up, GLFW_KEY_MINUS);                    // perspective
+          +    P2Button(pad.buttonMenu, GLFW_KEY_BACKSLASH);             // player 2 menu
+          +}
+          +
+           + (void)registerControllerCallbacks:(GCController *)controller {
+               GCExtendedGamepad *gamepad = controller.extendedGamepad;
+           
+          +    if (NO) { // keyboard is player 1
+          +        firstController = controller;
+          +    } else {
+          +        [self registerSecondPlayerCallbacks:gamepad];
+          +        return;
+          +    }
+          +
+               gamepad.leftShoulder.pressedChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+                   [self sendKeyEvent:GLFW_GAMEPAD_BUTTON_LEFT_BUMPER pressed:pressed];
+               };
+          @@ -218,6 +270,9 @@ BOOL leftShiftHeld;
+           }
+           
+           + (void)unregisterControllerCallbacks:(GCController *)controller {
+          +    if (firstController == controller) {
+          +        firstController = nil;
+          +    }
+               GCExtendedGamepad *gamepad = controller.extendedGamepad;
+               gamepad.leftShoulder.pressedChangedHandler = nil;
+               gamepad.rightShoulder.pressedChangedHandler = nil;
+          PATCH_END
+          git apply p2.diff
+
+      - name: Build
+        run: gmake -j$(sysctl -n hw.ncpu) package PLATFORM=2 BOOTJDK="$JAVA_HOME/bin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Amethyst-Controller-P2
+          path: artifacts/*.ipa
