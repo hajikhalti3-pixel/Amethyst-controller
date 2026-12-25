@@ -1,4 +1,4 @@
-name: Amethyst Controller Player 2
+name: Amethyst 2 Controller
 
 on:
   push:
@@ -97,9 +97,9 @@ jobs:
            + (void)registerControllerCallbacks:(GCController *)controller {
                GCExtendedGamepad *gamepad = controller.extendedGamepad;
            
-          +    if (NO) { // keyboard is player 1
+          +    if (firstController == nil) {
           +        firstController = controller;
-          +    } else {
+          +    } else if (firstController != controller) {
           +        [self registerSecondPlayerCallbacks:gamepad];
           +        return;
           +    }
@@ -125,5 +125,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Amethyst-Controller-P2
+          name: Amethyst-2-Controller
           path: artifacts/*.ipa
