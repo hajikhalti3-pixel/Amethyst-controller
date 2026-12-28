@@ -1,46 +1,36 @@
-name: Amethyst 2 Controller
+name: Air 26.4.1 mit 2 Controllern
 
 on:
-  push:
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
+      - name: Xcode 26 waehlen
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)/Contents/Developer"
+
+      - name: Werkzeuge installieren
+        run: |
+          sudo rm -f /opt/homebrew/bin/openssl || true
+          brew unlink openssl@1.1 || true
+          brew update || true
+          brew install make ldid || true
+          brew install --cask temurin@8
+
       - uses: actions/checkout@v4
         with:
-          repository: AngelAuraMC/Amethyst-iOS
-          ref: f98c4133c72d39e06ceac42b57cc4477c52105fc
-          submodules: recursive
+          repository: herbrine8403/Amethyst-iOS-MyRemastered
+          ref: c55916e8bffff2ff6c04ebb863c6685b9f366813
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: zulu
-          java-version: '8'
+      - name: Submodule laden
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: git submodule update --init --recursive
 
-      - name: Install tools
-        run: brew install ldid make
-
-      - name: Add second controller support
+      - name: Zweiten Controller einbauen
         run: |
           cat > p2.diff <<'PATCH_END'
-          diff --git a/Natives/SurfaceViewController.m b/Natives/SurfaceViewController.m
-          index d8dc313..b48262f 100644
-          --- a/Natives/SurfaceViewController.m
-          +++ b/Natives/SurfaceViewController.m
-          @@ -249,9 +249,9 @@ static GameSurfaceView* pojavWindow;
-                       self.ctrlView.hidden = NO;
-                   }
-               }];
-          -    if (GCController.controllers.count == 1) {
-          +    for (GCController *controller in GCController.controllers) {
-                   [ControllerInput initKeycodeTable];
-          -        [ControllerInput registerControllerCallbacks:GCController.controllers.firstObject];
-          +        [ControllerInput registerControllerCallbacks:controller];
-               }
-           
-               [self.rootView addSubview:self.inputTextField];
           diff --git a/Natives/input/ControllerInput.m b/Natives/input/ControllerInput.m
           index e015930..ef5ce2a 100644
           --- a/Natives/input/ControllerInput.m
@@ -118,12 +108,137 @@ jobs:
                gamepad.leftShoulder.pressedChangedHandler = nil;
                gamepad.rightShoulder.pressedChangedHandler = nil;
           PATCH_END
-          git apply p2.diff
+          git apply --recount p2.diff
+          python3 - <<'PY'
+          p = 'Natives/SurfaceViewController.m'
+          s = open(p, encoding='utf-8').read()
+          old_if = 'if (GCController.controllers.count == 1) {'
+          old_reg = 'registerControllerCallbacks:GCController.controllers.firstObject];'
+          assert s.count(old_if) == 1 and s.count(old_reg) == 1, 'Stelle nicht gefunden'
+          s = s.replace(old_if, 'for (GCController *controller in GCController.controllers) {')
+          s = s.replace(old_reg, 'registerControllerCallbacks:controller];')
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
 
-      - name: Build
-        run: gmake -j$(sysctl -n hw.ncpu) package PLATFORM=2 BOOTJDK="$JAVA_HOME/bin"
+      - name: Air bauen
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+          BUILD_MOBILEGL: "1"
+        run: gmake -j$(sysctl -n hw.ncpu) package PLATFORM=2
+
+      - name: App entpacken
+        run: |
+          IPA=$(ls -S artifacts/*.ipa | grep -vi -e slimmed -e trollstore | head -n 1)
+          test -n "$IPA"
+          mkdir app
+          unzip -q "$IPA" -d app
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Write the fix
+        run: |
+          mkdir -p src
+          cat > src/MacFix.java <<'JAVA'
+          import java.io.*;
+          import java.lang.instrument.Instrumentation;
+
+          // Runs Air's original agent first, then adds our fix on new Java.
+          public class MacFix {
+              public static void premain(String args, Instrumentation inst) throws Exception {
+                  try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                          MacFix.class.getResourceAsStream("/macfix-original.txt")))) {
+                      Class<?> c = Class.forName(r.readLine());
+                      try {
+                          c.getMethod("premain", String.class, Instrumentation.class).invoke(null, args, inst);
+                      } catch (NoSuchMethodException e) {
+                          c.getMethod("premain", String.class).invoke(null, args);
+                      }
+                  }
+                  try {
+                      Class.forName("java.lang.classfile.ClassFile");
+                      Class.forName("MacFixTransformer")
+                           .getMethod("install", Instrumentation.class).invoke(null, inst);
+                  } catch (ClassNotFoundException oldJava) {
+                      // Old Minecraft/Java versions do not need the fix
+                  }
+              }
+          }
+          JAVA
+          cat > src/MacFixTransformer.java <<'JAVA'
+          import java.lang.classfile.*;
+          import java.lang.instrument.*;
+          import java.security.ProtectionDomain;
+
+          // Empties every void method in MacosUtil (Mac-only window code).
+          public class MacFixTransformer implements ClassFileTransformer {
+              public static void install(Instrumentation inst) {
+                  inst.addTransformer(new MacFixTransformer());
+              }
+
+              @Override
+              public byte[] transform(ClassLoader loader, String name, Class<?> cls,
+                                      ProtectionDomain domain, byte[] bytes) {
+                  if (!"com/mojang/blaze3d/platform/MacosUtil".equals(name)) return null;
+                  try {
+                      ClassFile cf = ClassFile.of();
+                      byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethods(
+                          m -> m.methodType().stringValue().endsWith(")V")
+                               && !m.methodName().stringValue().startsWith("<"),
+                          (builder, element) -> {
+                              if (element instanceof CodeModel) builder.withCode(code -> code.return_());
+                              else builder.with(element);
+                          }));
+                      System.out.println("[MacFix] MacosUtil patched");
+                      return out;
+                  } catch (Throwable t) {
+                      t.printStackTrace();
+                      return null;
+                  }
+              }
+          }
+          JAVA
+
+      - name: Compile and inject
+        run: |
+          mkdir classes
+          javac --release 8 -d classes src/MacFix.java
+          javac --release 24 -d classes src/MacFixTransformer.java
+          cat > inject.py <<'PY'
+          import glob, os, re, zipfile
+
+          found = 0
+          for jar in glob.glob('app/Payload/*.app/**/*.jar', recursive=True):
+              with zipfile.ZipFile(jar) as z:
+                  if 'META-INF/MANIFEST.MF' not in z.namelist():
+                      continue
+                  mf = z.read('META-INF/MANIFEST.MF').decode()
+                  mf = mf.replace('\r\n', '\n').replace('\n ', '')
+                  m = re.search(r'^Premain-Class: *(\S*PatchJNAAgent)\s*$', mf, re.M)
+                  if not m:
+                      continue
+                  entries = [(i, z.read(i)) for i in z.infolist()
+                             if i.filename != 'META-INF/MANIFEST.MF']
+              mf = mf[:m.start()] + 'Premain-Class: MacFix' + mf[m.end():]
+              with zipfile.ZipFile(jar, 'w', zipfile.ZIP_DEFLATED) as z:
+                  z.writestr('META-INF/MANIFEST.MF', mf.rstrip() + '\n\n')
+                  for info, data in entries:
+                      z.writestr(info, data)
+                  z.writestr('macfix-original.txt', m.group(1) + '\n')
+                  for c in glob.glob('classes/*.class'):
+                      z.write(c, os.path.basename(c))
+              print('Patched', jar)
+              found += 1
+
+          if not found:
+              raise SystemExit('PatchJNAAgent jar not found, nothing patched')
+          PY
+          python3 inject.py
+          (cd app && zip -qry ../Air-26.4-2P.ipa .)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Amethyst-2-Controller
-          path: artifacts/*.ipa
+          name: Air-26.4-2P
+          path: Air-26.4-2P.ipa
